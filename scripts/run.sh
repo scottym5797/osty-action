@@ -109,7 +109,7 @@ resolve_version() {
 
 download_osty() {
 	local version os arch archive expected actual
-	version="$(resolve_version "${OSTY_VERSION:-0.1.0}")"
+	version="$(resolve_version "${OSTY_VERSION:-latest}")"
 	os="$(detect_os)"
 	arch="$(detect_arch)"
 	archive="osty_${version}_${os}_${arch}.tar.gz"
@@ -310,6 +310,44 @@ run_stamp() {
 	set_output attestation-path "$attestation"
 }
 
+run_xray() {
+	local report gate_code=0 args=(xray --format json)
+	local fail_on="${FAIL_ON:-kev,critical}"
+	command -v python3 >/dev/null 2>&1 || die 1 "python3 is required for mode xray"
+	local rule
+	for rule in ${fail_on//,/ }; do
+		case "$rule" in
+		kev | critical | high | any | none) ;;
+		*) die 2 "fail-on must be a comma-separated list of kev, critical, high, any or none, got \"$fail_on\"" ;;
+		esac
+	done
+	report="$(mktemp "$state_dir/osty-xray-XXXXXX")"
+	if [ "${REACHABILITY:-auto}" = "off" ]; then
+		args+=(--reachability off)
+	elif docker info >/dev/null 2>&1; then
+		args+=(--pull-analyzers)
+	else
+		log "Docker is not available; running without code analysis"
+		args+=(--reachability off)
+	fi
+	args+=(--out "$report")
+	log "osty ${args[*]}"
+	"$osty" "${args[@]}" || die 1 "osty xray failed"
+	set_output report-path "$report"
+	local gate=(--report "$report" --fail-on "$fail_on")
+	[ -n "${BASELINE:-}" ] && gate+=(--baseline "$BASELINE")
+	[ -n "${WRITE_BASELINE:-}" ] && gate+=(--write-baseline "$WRITE_BASELINE")
+	[ -n "${SARIF:-}" ] && gate+=(--sarif "$SARIF")
+	[ -n "${GITHUB_STEP_SUMMARY:-}" ] && gate+=(--summary "$GITHUB_STEP_SUMMARY")
+	[ -n "${GITHUB_OUTPUT:-}" ] && gate+=(--outputs "$GITHUB_OUTPUT")
+	python3 -I "$GITHUB_ACTION_PATH/scripts/xray_gate.py" "${gate[@]}" || gate_code=$?
+	case "$gate_code" in
+	0) ;;
+	1) die 1 "osty xray found vulnerabilities matching fail-on ($fail_on)" ;;
+	*) exit "$gate_code" ;;
+	esac
+}
+
 main() {
 	local policy lockfile
 	local fail_on_block="${FAIL_ON_BLOCK:-true}"
@@ -317,6 +355,14 @@ main() {
 	resolve_osty
 	cd "${WORKING_DIRECTORY:-.}" || die 1 "working-directory ${WORKING_DIRECTORY:-.} does not exist"
 	"$osty" version >&2
+	case "${MODE:-xray}" in
+	xray)
+		run_xray
+		return 0
+		;;
+	verify) ;;
+	*) die 2 "mode must be xray or verify, got \"${MODE}\"" ;;
+	esac
 	policy="$(resolve_policy)"
 	validate_policy "$policy"
 	import_airgap

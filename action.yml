@@ -1,15 +1,39 @@
-name: Osty Supply-Chain Firewall
-description: Gate lockfiles against signed Osty verdicts, validate .osty/policy.yaml and sign Ed25519 provenance with osty stamp.
+name: Osty
+description: Find the vulnerabilities that matter in your dependencies (osty xray), or gate lockfiles against signed Osty verdicts (osty verify).
 author: Osty
 branding:
   icon: shield
   color: blue
 
 inputs:
-  version:
-    description: osty release to download from github.com/osty-dev/osty, as 0.1.0, v0.1.0 or latest. Ignored when osty-bin is set.
+  mode:
+    description: "xray: scan dependencies for known vulnerabilities and fail on fail-on. verify: gate the lockfile against signed Guard verdicts (needs a verdict cache)."
     required: false
-    default: "0.1.0"
+    default: xray
+  fail-on:
+    description: "mode xray: comma-separated findings that fail the step: kev, critical, high, any or none. With a baseline, only new findings count."
+    required: false
+    default: kev,critical
+  baseline:
+    description: mode xray. Baseline file from write-baseline; findings in it do not fail the step.
+    required: false
+    default: ""
+  write-baseline:
+    description: mode xray. Write the current findings to this file, to commit as a baseline.
+    required: false
+    default: ""
+  sarif:
+    description: mode xray. Write a SARIF 2.1.0 file here, one result per upgrade, for github/codeql-action/upload-sarif.
+    required: false
+    default: ""
+  reachability:
+    description: "mode xray: auto runs Osty's code analysis when Docker is available; off skips it."
+    required: false
+    default: auto
+  version:
+    description: osty release to download from github.com/osty-dev/osty, as 0.1.8, v0.1.8 or latest. The download is checksum-verified. Ignored when osty-bin is set.
+    required: false
+    default: latest
   osty-bin:
     description: Path to a preinstalled osty binary. Skips the download, for offline or self-hosted runners.
     required: false
@@ -68,6 +92,24 @@ inputs:
     default: "true"
 
 outputs:
+  result:
+    description: "mode xray: passed, failed or incomplete."
+    value: ${{ steps.osty.outputs.result }}
+  matched:
+    description: mode xray. Findings that matched fail-on.
+    value: ${{ steps.osty.outputs.matched }}
+  new:
+    description: mode xray. Actionable findings not in the baseline (all of them without one).
+    value: ${{ steps.osty.outputs.new }}
+  upgrades:
+    description: mode xray. Number of package upgrades that fix every finding.
+    value: ${{ steps.osty.outputs.upgrades }}
+  sarif-path:
+    description: mode xray. Absolute path of the SARIF file, when sarif is set.
+    value: ${{ steps.osty.outputs.sarif-path }}
+  report-path:
+    description: mode xray. Path of the full osty xray JSON report.
+    value: ${{ steps.osty.outputs.report-path }}
   blocked:
     description: Number of dependencies osty verify blocked.
     value: ${{ steps.osty.outputs.blocked }}
@@ -96,6 +138,12 @@ runs:
     - id: osty
       shell: bash
       env:
+        MODE: ${{ inputs.mode }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        BASELINE: ${{ inputs.baseline }}
+        WRITE_BASELINE: ${{ inputs.write-baseline }}
+        SARIF: ${{ inputs.sarif }}
+        REACHABILITY: ${{ inputs.reachability }}
         OSTY_VERSION: ${{ inputs.version }}
         OSTY_BIN: ${{ inputs.osty-bin }}
         POLICY: ${{ inputs.policy }}

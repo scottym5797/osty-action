@@ -20,6 +20,39 @@ Results land in step outputs and in a Markdown table on the job summary.
 | Requires GitHub write permissions or SaaS API token | No (`contents: read` only) | Usually requires API token | Requires GitHub App install |
 | Built-in Ed25519 provenance attestation | Yes (`stamp-artifact-digest`) | No | No |
 
+## Check dependencies for vulnerabilities that matter
+
+```yaml
+name: osty
+on:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * *"
+permissions:
+  contents: read
+  security-events: write   # only for the SARIF upload
+jobs:
+  xray:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: osty
+        uses: osty-dev/osty-action@v1
+        with:
+          fail-on: kev,critical        # or high, any, none
+          baseline: .osty/baseline.json
+          sarif: osty.sarif
+      - if: always() && steps.osty.outputs.sarif-path != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: osty.sarif
+```
+
+- The step fails (exit 1) on known-exploited or critical findings, and the job summary lists the upgrades that fix them.
+- It also fails (exit 3) if Osty loaded no vulnerability data or found no lockfile, so a scan that checked nothing never passes.
+- With `baseline`, only findings that are new since the baseline fail the step. Create it once with `write-baseline: .osty/baseline.json` and `fail-on: none`, then commit it.
+- Code analysis runs when Docker is available (it is on GitHub-hosted Linux runners). Set `reachability: off` to skip it.
+
 ## Gate a lockfile on every pull request
 
 ```yaml
@@ -38,6 +71,7 @@ jobs:
       - id: osty
         uses: osty-dev/osty-action@v1
         with:
+          mode: verify
           lockfile: package-lock.json
           cache: .osty/edge-cache.sqlite
 ```
@@ -50,6 +84,7 @@ The action runs `osty airgap import`, which checks every bundle signature, the c
       - id: osty
         uses: osty-dev/osty-action@v1
         with:
+          mode: verify
           lockfile: package-lock.json
           airgap-archive: osty-intel.tar.gz
           airgap-brain-public-key: .osty/brain.pub.pem
@@ -63,6 +98,7 @@ With no cache, or no verdict for a package, `osty verify` fails closed: the pack
       - id: osty
         uses: osty-dev/osty-action@v1
         with:
+          mode: verify
           lockfile: package-lock.json
           cache: .osty/edge-cache.sqlite
           fail-on-block: "false"
@@ -94,6 +130,7 @@ jobs:
       - id: osty
         uses: osty-dev/osty-action@v1
         with:
+          mode: verify
           lockfile: package-lock.json
           cache: .osty/edge-cache.sqlite
           stamp-artifact-digest: ${{ steps.digest.outputs.sha256 }}
