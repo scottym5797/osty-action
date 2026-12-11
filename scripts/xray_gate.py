@@ -4,8 +4,12 @@
 Exit codes: 0 pass, 1 findings matched fail-on, 2 usage error,
 3 incomplete scan (no vulnerability data, no lockfile, or an unreadable lockfile).
 A scan that checked nothing must never pass.
+
+Grace: findings that were already there when the baseline started get a deadline
+(grace kev=14d,critical=30d by default). New findings matching fail-on fail now.
 """
 import argparse
+import datetime as dt
 import json
 import os
 import re
@@ -19,8 +23,9 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--report", required=True)
     p.add_argument("--fail-on", default="kev,critical")
-    p.add_argument("--baseline", default="")
-    p.add_argument("--write-baseline", default="")
+    p.add_argument("--grace", default="kev=14d,critical=30d")
+    p.add_argument("--baseline", default="", help="baseline file to read, created if missing (see --create-baseline)")
+    p.add_argument("--create-baseline", default="true", help="create a missing baseline (false on pull requests)")
     p.add_argument("--sarif", default="")
     p.add_argument("--summary", default="")
     p.add_argument("--outputs", default="")
@@ -34,6 +39,48 @@ def fail_on_set(raw):
         print(f"::error title=osty-action::fail-on must be a comma-separated list of {', '.join(sorted(FAIL_ON_CHOICES))}, got \"{raw}\"", file=sys.stderr)
         sys.exit(2)
     return items
+
+
+GRACE_RULES = {"kev", "critical", "high", "any"}
+FOREVER = None
+
+
+def parse_grace(raw, rules):
+    """'kev=14d,critical=30d', '0', 'forever' or '30d' -> {rule: timedelta or FOREVER}. Unlisted rules get 0."""
+    out = {}
+    for tok in [t.strip().lower() for t in raw.split(",") if t.strip()]:
+        rule, _, dur = tok.rpartition("=")
+        m = re.fullmatch(r"(\d+)d|0|forever", dur)
+        if not m or (rule and rule not in GRACE_RULES):
+            print(f"::error title=osty-action::grace must look like kev=14d,critical=30d, 0 or forever, got \"{raw}\"", file=sys.stderr)
+            sys.exit(2)
+        value = FOREVER if dur == "forever" else dt.timedelta(days=int(m.group(1) or 0))
+        for r in ([rule] if rule else sorted(GRACE_RULES)):
+            out[r] = value
+    return {r: out.get(r, dt.timedelta(0)) for r in GRACE_RULES}
+
+
+def matched_rules(f, rules):
+    sev = str(f.get("severity", "")).upper()
+    hit = []
+    if "any" in rules:
+        hit.append("any")
+    if "kev" in rules and f.get("is_kev"):
+        hit.append("kev")
+    if "critical" in rules and sev == "CRITICAL":
+        hit.append("critical")
+    if "high" in rules and sev in ("CRITICAL", "HIGH"):
+        hit.append("high")
+    return hit
+
+
+def now_utc():
+    forced = os.environ.get("OSTY_NOW")  # tests only
+    return dt.datetime.fromisoformat(forced.replace("Z", "+00:00")) if forced else dt.datetime.now(dt.timezone.utc)
+
+
+def day(d):
+    return f"{d.day} {d.strftime('%b %Y')}"
 
 
 def version_key(v):
@@ -82,14 +129,6 @@ def package_notes(report):
             for i in lock.get("issues") or [] if is_package_note(i)]
 
 
-def matches(f, rules):
-    if "any" in rules:
-        return True
-    sev = str(f.get("severity", "")).upper()
-    return ("kev" in rules and f.get("is_kev")) or ("critical" in rules and sev == "CRITICAL") or (
-        "high" in rules and sev in ("CRITICAL", "HIGH"))
-
-
 def build_groups(findings):
     groups = {}
     for f in findings:
@@ -105,6 +144,9 @@ def build_groups(findings):
         g["high"] = sum(1 for f in fs if str(f.get("severity")).upper() == "HIGH")
         g["new"] = sum(1 for f in fs if f.get("_new"))
         g["matched"] = sum(1 for f in fs if f.get("_matched"))
+        dues = [f["_due"] for f in fs if f.get("_due")]
+        g["due"] = min(dues) if dues else None
+        g["overdue"] = any(f.get("_overdue") for f in fs)
         g["epss"] = max((f.get("epss_score") or 0) for f in fs)
         g["locations"] = sorted({loc for f in fs for loc in (f.get("locations") or [])})
         out.append(g)
@@ -160,7 +202,8 @@ def write_sarif(path, groups, repo_root):
         results.append({
             "ruleId": rule_id,
             "level": level,
-            "message": {"text": f"Upgrade {name} {g['version']}{target}: {len(g['findings'])} advisories ({counts_text(g)})."},
+            "message": {"text": f"Upgrade {name} {g['version']}{target}: {len(g['findings'])} advisories ({counts_text(g)})."
+                        + (f" Fails this check from {day(g['due'])}." if g.get("due") and not g["matched"] else "")},
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": file}, "region": {"startLine": line, "startColumn": col}}}],
             "partialFingerprints": {"ostyGroup": f"{g['purl_base']}@{g['version']}"},
         })
@@ -189,39 +232,73 @@ def main():
         return 3
 
     actionable = [f for f in report.get("findings") or [] if f.get("classification") == "ACTIONABLE"]
-    baseline = set()
+    grace = parse_grace(args.grace, rules)
+    now = now_utc()
+    created, known, started, notes_top = None, set(), False, []
     if args.baseline:
-        if not os.path.isfile(args.baseline):
-            print(f"::error title=osty-action::baseline {args.baseline} does not exist; create it with write-baseline", file=sys.stderr)
-            return 2
-        with open(args.baseline, encoding="utf-8") as fh:
-            baseline = set(json.load(fh).get("findings") or [])
+        if os.path.isfile(args.baseline):
+            with open(args.baseline, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict) or not data.get("created"):
+                print(f"::error title=osty-action::{args.baseline} has no created date. Delete it to start a new baseline.", file=sys.stderr)
+                return 2
+            created = dt.datetime.fromisoformat(str(data["created"]).replace("Z", "+00:00"))
+            known = set(data.get("findings") or [])
+        else:
+            created, known, started = now, {finding_key(f) for f in actionable}, True
+            if args.create_baseline == "true":
+                os.makedirs(os.path.dirname(os.path.abspath(args.baseline)), exist_ok=True)
+                with open(args.baseline, "w", encoding="utf-8") as fh:
+                    json.dump({"tool": "osty-xray", "version": 2, "created": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                               "findings": sorted(known)}, fh, indent=2)
+                    fh.write("\n")
+                outputs["baseline-created"] = "true"
+                notes_top.append(f"Started a baseline today: findings already here get until their deadline ({grace_text(grace, rules)}). New ones fail now.")
+            else:
+                notes_top.append("No baseline yet (one is started by a push or scheduled run), so today counts as its start.")
+
     for f in actionable:
-        f["_new"] = finding_key(f) not in baseline
-        f["_matched"] = f["_new"] and "none" not in rules and matches(f, rules)
+        key = finding_key(f)
+        f["_new"] = created is None or key not in known
+        hit = [] if "none" in rules else matched_rules(f, rules)
+        f["_matched"] = False
+        if not hit:
+            continue
+        if f["_new"]:
+            f["_matched"] = True
+            continue
+        waits = [grace[r] for r in hit]
+        wait = FOREVER if all(w is FOREVER for w in waits) else min(w for w in waits if w is not FOREVER)
+        if wait is FOREVER:
+            continue
+        due = created + wait
+        if now >= due:
+            f["_matched"] = f["_overdue"] = True
+        else:
+            f["_due"] = due
 
     groups = build_groups(actionable)
     matched = sum(1 for f in actionable if f["_matched"])
     new = sum(1 for f in actionable if f["_new"])
+    due_groups = [g for g in groups if g["due"] and not g["matched"]]
     packages = report["summary"]["packages"]["packages"]
 
-    if args.write_baseline:
-        with open(args.write_baseline, "w", encoding="utf-8") as fh:
-            json.dump({"tool": "osty-xray", "findings": sorted(finding_key(f) for f in actionable)}, fh, indent=2)
-            fh.write("\n")
     if args.sarif:
         write_sarif(args.sarif, groups, os.getcwd())
 
     status = "failed" if matched else "passed"
     head = f"{len(actionable)} advisories in {len(groups)} of {packages} packages → {len(groups)} upgrades"
-    if baseline:
-        head += f" · {new} new since baseline"
-    lines += [f"### Osty X-Ray: {status}", "", head, ""]
+    if created and not started:
+        head += f" · baseline from {day(created)}, {new} new since"
+    lines += [f"### Osty X-Ray: {status}", "", head, ""] + [n + "\n" for n in notes_top]
+    if due_groups:
+        nxt = min(g["due"] for g in due_groups)
+        lines += [f"**{len(due_groups)} upgrade(s) have a deadline.** The first fails this check on {day(nxt)}.", ""]
     if groups:
-        lines += ["| # | Upgrade | Advisories | New |", "| ---: | --- | --- | ---: |"]
+        lines += ["| # | Upgrade | Advisories | Status |", "| ---: | --- | --- | --- |"]
         for i, g in enumerate(groups[:MAX_ROWS], 1):
             target = g["target"] or "no fix yet"
-            lines.append(f"| {i} | **{package_name(g['purl_base'])}** {g['version']} → {target} | {counts_text(g)} | {g['new']} |")
+            lines.append(f"| {i} | **{package_name(g['purl_base'])}** {g['version']} → {target} | {counts_text(g)} | {status_text(g, now)} |")
         lines.append("")
         if len(groups) > MAX_ROWS:
             lines += [f"…and {len(groups) - MAX_ROWS} more upgrades, ranked lower. The full list is in the report (report-path output){' and the Security tab' if args.sarif else ''}.", ""]
@@ -230,15 +307,36 @@ def main():
         lines += [f"Not checked ({len(notes)}): " + "; ".join(notes[:5]) + (" …" if len(notes) > 5 else ""), ""]
         for n in notes[:10]:
             print(f"::warning title=osty-action::{n}", file=sys.stderr)
-    rule_text = "never fails" if "none" in rules else f"fails on: {', '.join(sorted(rules))}"
-    lines.append(f"{matched} finding(s) matched ({rule_text}{', new only' if baseline else ''}).")
+    for g in due_groups[:5]:
+        print(f"::warning title=osty-action::{package_name(g['purl_base'])} {g['version']} → {g['target'] or 'no fix yet'} ({counts_text(g)}) fails this check from {day(g['due'])}", file=sys.stderr)
+    rule_text = "never fails" if "none" in rules else f"fails on: {', '.join(sorted(rules))}; grace for findings already there: {grace_text(grace, rules)}" if created else f"fails on: {', '.join(sorted(rules))}"
+    lines.append(f"{matched} finding(s) fail this check ({rule_text}).")
     outputs.update({"result": status, "exit-code": "1" if matched else "0", "actionable": str(len(actionable)),
-                    "new": str(new), "matched": str(matched), "upgrades": str(len(groups))})
+                    "new": str(new), "matched": str(matched), "upgrades": str(len(groups)), "due": str(len(due_groups)),
+                    "next-due": min(g["due"] for g in due_groups).strftime("%Y-%m-%d") if due_groups else ""})
     if args.sarif:
         outputs["sarif-path"] = os.path.abspath(args.sarif)
     finish(args, lines, outputs)
     print(f"osty-action: xray {status}: {head}; {matched} matched fail-on", file=sys.stderr)
     return 1 if matched else 0
+
+
+def grace_text(grace, rules):
+    shown = [r for r in ("kev", "critical", "high", "any") if r in rules]
+    def one(w):
+        return "forever" if w is FOREVER else "none" if not w else f"{w.days} days"
+    return ", ".join(f"{'known exploited' if r == 'kev' else r} {one(grace[r])}" for r in shown) or "none"
+
+
+def status_text(g, now):
+    if g["matched"]:
+        if g["overdue"]:
+            return "**fails now** (past its deadline)"
+        return "**fails now** (new)"
+    if g["due"]:
+        days = (g["due"] - now).days
+        return f"fails from {day(g['due'])} ({days} days)" if days >= 1 else f"fails from {day(g['due'])} (today)"
+    return "—"
 
 
 def finish(args, lines, outputs):

@@ -329,6 +329,24 @@ run_xray() {
 		*) die 2 "fail-on must be a comma-separated list of kev, critical, high, any or none, got \"$fail_on\"" ;;
 		esac
 	done
+	local grace="${GRACE:-kev=14d,critical=30d}" tok
+	for tok in ${grace//,/ }; do
+		[[ "$tok" =~ ^((kev|critical|high|any)=)?([0-9]+d|0|forever)$ ]] ||
+			die 2 "grace must look like kev=14d,critical=30d, 0 or forever, got \"$grace\""
+	done
+	local baseline_file="" create_baseline=true
+	case "${BASELINE:-auto}" in
+	none) ;;
+	auto)
+		[ -n "${OSTY_BASELINE_DIR:-}" ] || die 2 "baseline auto needs OSTY_BASELINE_DIR; set baseline to a file path or none"
+		baseline_file="$OSTY_BASELINE_DIR/baseline.json"
+		;;
+	*) baseline_file="$BASELINE" ;;
+	esac
+	# Pull requests read a baseline but never start one: only pushes and scheduled runs do.
+	case "${GITHUB_EVENT_NAME:-}" in
+	pull_request | pull_request_target | merge_group) create_baseline=false ;;
+	esac
 	report="$(mktemp "$state_dir/osty-xray-XXXXXX")"
 	if [ "${REACHABILITY:-auto}" = "off" ]; then
 		args+=(--reachability off)
@@ -352,13 +370,15 @@ run_xray() {
 	log "osty ${args[*]}"
 	"$osty" "${args[@]}" || die 1 "osty xray failed"
 	set_output report-path "$report"
-	local gate=(--report "$report" --fail-on "$fail_on")
-	[ -n "${BASELINE:-}" ] && gate+=(--baseline "$BASELINE")
-	[ -n "${WRITE_BASELINE:-}" ] && gate+=(--write-baseline "$WRITE_BASELINE")
+	local gate=(--report "$report" --fail-on "$fail_on" --grace "$grace" --create-baseline "$create_baseline")
+	[ -n "$baseline_file" ] && gate+=(--baseline "$baseline_file")
 	[ -n "${SARIF:-}" ] && gate+=(--sarif "$SARIF")
 	[ -n "${GITHUB_STEP_SUMMARY:-}" ] && gate+=(--summary "$GITHUB_STEP_SUMMARY")
 	[ -n "${GITHUB_OUTPUT:-}" ] && gate+=(--outputs "$GITHUB_OUTPUT")
 	python3 -I "$GITHUB_ACTION_PATH/scripts/xray_gate.py" "${gate[@]}" || gate_code=$?
+	if [ -n "$baseline_file" ] && [ "${BASELINE:-auto}" != "auto" ] && [ "$create_baseline" = true ] && git -C "$(dirname "$baseline_file")" status --porcelain -- "$(basename "$baseline_file")" 2>/dev/null | grep -q '^??'; then
+		echo "::warning title=osty-action::Started a baseline at $baseline_file. Commit it, or deadlines restart on every run."
+	fi
 	case "$gate_code" in
 	0) ;;
 	1) die 1 "osty xray found vulnerabilities matching fail-on ($fail_on)" ;;

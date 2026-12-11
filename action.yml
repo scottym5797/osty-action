@@ -11,17 +11,17 @@ inputs:
     required: false
     default: xray
   fail-on:
-    description: "mode xray: comma-separated findings that fail the step: kev, critical, high, any or none. With a baseline, only new findings count."
+    description: "mode xray: comma-separated findings that can fail the step: kev (known exploited), critical, high (and critical), any, or none."
     required: false
     default: kev,critical
+  grace:
+    description: "mode xray: how long findings that were already there when the baseline started get before they fail, per fail-on rule, such as kev=14d,critical=30d. 0 fails them now; forever never fails them. Rules not listed get 0. New findings always fail now."
+    required: false
+    default: kev=14d,critical=30d
   baseline:
-    description: mode xray. Baseline file from write-baseline; findings in it do not fail the step.
+    description: "mode xray: auto keeps the baseline between runs in GitHub's Actions cache. A file path reads that file, creating it on the first run, for you to commit. none uses no baseline, so everything matching fail-on fails now. Pull requests read a baseline but never start one."
     required: false
-    default: ""
-  write-baseline:
-    description: mode xray. Write the current findings to this file, to commit as a baseline.
-    required: false
-    default: ""
+    default: auto
   sarif:
     description: mode xray. Write a SARIF 2.1.0 file here, one result per upgrade, for github/codeql-action/upload-sarif.
     required: false
@@ -103,8 +103,17 @@ outputs:
     description: mode xray. Findings that matched fail-on.
     value: ${{ steps.osty.outputs.matched }}
   new:
-    description: mode xray. Actionable findings not in the baseline (all of them without one).
+    description: mode xray. Actionable findings that were not there when the baseline started (all of them without one).
     value: ${{ steps.osty.outputs.new }}
+  due:
+    description: mode xray. Upgrades that pass now but have a deadline.
+    value: ${{ steps.osty.outputs.due }}
+  next-due:
+    description: mode xray. Date (YYYY-MM-DD) the first deadline is reached, empty if none.
+    value: ${{ steps.osty.outputs.next-due }}
+  baseline-created:
+    description: mode xray. true when this run started the baseline.
+    value: ${{ steps.osty.outputs.baseline-created }}
   upgrades:
     description: mode xray. Number of package upgrades that fix every finding.
     value: ${{ steps.osty.outputs.upgrades }}
@@ -139,13 +148,20 @@ outputs:
 runs:
   using: composite
   steps:
+    - if: inputs.mode == 'xray' && inputs.baseline == 'auto'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/osty-baseline
+        key: osty-xray-baseline-${{ inputs.working-directory }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: osty-xray-baseline-${{ inputs.working-directory }}-
     - id: osty
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
         FAIL_ON: ${{ inputs.fail-on }}
         BASELINE: ${{ inputs.baseline }}
-        WRITE_BASELINE: ${{ inputs.write-baseline }}
+        GRACE: ${{ inputs.grace }}
+        OSTY_BASELINE_DIR: ${{ runner.temp }}/osty-baseline
         SARIF: ${{ inputs.sarif }}
         REACHABILITY: ${{ inputs.reachability }}
         DEPENDENCY_CACHE: ${{ inputs.dependency-cache }}
@@ -165,3 +181,8 @@ runs:
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
         FAIL_ON_BLOCK: ${{ inputs.fail-on-block }}
       run: '"$GITHUB_ACTION_PATH/scripts/run.sh"'
+    - if: always() && inputs.mode == 'xray' && inputs.baseline == 'auto' && steps.osty.outputs.baseline-created == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/osty-baseline
+        key: osty-xray-baseline-${{ inputs.working-directory }}-${{ github.run_id }}-${{ github.run_attempt }}
