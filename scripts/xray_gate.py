@@ -30,6 +30,7 @@ def parse_args():
     p.add_argument("--sarif", default="")
     p.add_argument("--summary", default="")
     p.add_argument("--outputs", default="")
+    p.add_argument("--print", action="store_true", help="also print the summary to the terminal as plain text")
     return p.parse_args()
 
 
@@ -276,6 +277,8 @@ def main():
             else:
                 notes_top.append("No baseline yet (one is started by a push or scheduled run), so today counts as its start.")
 
+    global NO_BASELINE
+    NO_BASELINE = created is None
     for f in actionable:
         key = finding_key(f)
         f["_new"] = created is None or key not in known
@@ -352,8 +355,11 @@ def main():
     if args.sarif:
         outputs["sarif-path"] = os.path.abspath(args.sarif)
     finish(args, lines, outputs)
-    print(f"osty-action: xray {status}: {head}; {matched} matched fail-on", file=sys.stderr)
+    print(f"osty-action: {'site check' if site else 'xray'} {status}: {head}; {matched} matched fail-on", file=sys.stderr)
     return 1 if matched else 0
+
+
+NO_BASELINE = False
 
 
 def plural(n, one, many=None):
@@ -381,14 +387,54 @@ def status_text(g, now):
     if g["matched"]:
         if g["overdue"]:
             return "**fails now** (past its deadline)"
-        return "**fails now** (new)"
+        return "**fails now**" if NO_BASELINE else "**fails now** (new)"
     if g["due"]:
         days = (g["due"] - now).days
         return f"fails from {day(g['due'])} ({days} days)" if days >= 1 else f"fails from {day(g['due'])} (today)"
     return "—"
 
 
+def render_text(lines, color):
+    """Markdown summary -> aligned plain text for a terminal."""
+    def style(text, code):
+        return f"\033[{code}m{text}\033[0m" if color else text
+
+    def clean(text):
+        text = text.replace("`", "")
+        if color:
+            text = re.sub(r"\*\*fails now\*\*", style("fails now", "31;1"), text)
+            text = re.sub(r"fails from ([^|]+?\))", lambda m: style("fails from " + m.group(1), "33"), text)
+            text = re.sub(r"\*\*(.+?)\*\*", lambda m: style(m.group(1), "1"), text)
+        return text.replace("**", "")
+
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("|"):
+            rows = []
+            while i < len(lines) and lines[i].startswith("|"):
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if not all(re.fullmatch(r":?-+:?", c) for c in cells):
+                    rows.append([clean(c) for c in cells])
+                i += 1
+            plain = [[re.sub(r"\033\[[0-9;]*m", "", c) for c in r] for r in rows]
+            widths = [max(len(r[k]) for r in plain if k < len(r)) for k in range(max(len(r) for r in rows))]
+            for n, (r, p) in enumerate(zip(rows, plain)):
+                cells = [c + " " * (widths[k] - len(p[k])) for k, c in enumerate(r)]
+                text = "  ".join(cells).rstrip()
+                out.append(style(text, "2") if n == 0 else text)
+            continue
+        if line.startswith("### "):
+            out.append(style(line[4:], "1"))
+        else:
+            out.append(clean(line))
+        i += 1
+    return "\n".join(out).rstrip() + "\n"
+
+
 def finish(args, lines, outputs):
+    if getattr(args, "print", False):
+        sys.stdout.write(render_text(lines, sys.stdout.isatty() and not os.environ.get("NO_COLOR")))
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
