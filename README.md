@@ -26,6 +26,8 @@ Results land in step outputs and in a Markdown table on the job summary.
 name: osty
 on:
   pull_request:
+  push:
+    branches: [main]
   schedule:
     - cron: "0 6 * * *"
 permissions:
@@ -37,10 +39,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: osty
-        uses: osty-dev/osty-action@v1
+        uses: osty-dev/osty-action@v2
         with:
-          fail-on: kev,critical        # or high, any, none
-          baseline: .osty/baseline.json
+          fail-on: kev,critical            # or high, any, none
+          grace: kev=14d,critical=30d      # the default
           sarif: osty.sarif
       - if: always() && steps.osty.outputs.sarif-path != ''
         uses: github/codeql-action/upload-sarif@v3
@@ -48,9 +50,11 @@ jobs:
           sarif_file: osty.sarif
 ```
 
-- The step fails (exit 1) on known-exploited or critical findings, and the job summary lists the upgrades that fix them.
-- It also fails (exit 3) if Osty loaded no vulnerability data or found no lockfile, so a scan that checked nothing never passes.
-- With `baseline`, only findings that are new since the baseline fail the step. Create it once with `write-baseline: .osty/baseline.json` and `fail-on: none`, then commit it.
+- **New findings** that match `fail-on` fail the step now (exit 1), and the job summary lists the upgrades that fix them.
+- **Findings already there when you install it** get a deadline instead of a red build: 14 days for known-exploited, 30 for critical. The summary counts down ("fails from 25 Dec 2026"), and the step fails once a deadline passes. Nothing is ignored for good unless you choose that.
+- **Grace is configurable** per rule: `grace: 0` fails everything now, `grace: kev=0,critical=30d` fails known-exploited now, and `grace: forever` only fails on new findings. Rules you don't list get 0.
+- **The baseline is kept for you** in GitHub's Actions cache (`baseline: auto`). A push or scheduled run starts it and pull requests read it. The daily schedule keeps the cache from expiring. If it's ever lost, the summary says a new baseline started that day. To review it in git instead, set `baseline: .osty/baseline.json` and commit the file the first run creates. `baseline: none` turns grace off.
+- The step also fails (exit 3) if Osty loaded no vulnerability data or found no lockfile, so a scan that checked nothing never passes.
 - Code analysis runs when Docker is available (it is on GitHub-hosted Linux runners). Set `reachability: off` to skip it.
 - Supports npm, pnpm, yarn, bun, uv, poetry, Pipfile, requirements.txt, Go, Cargo, Bundler, Composer, Maven and Gradle lockfiles. For Maven, run `mvn -q dependency:go-offline` first and set `dependency-cache: maven=~/.m2/repository` so parent POMs and BOMs resolve.
 - A package osty can't check (for example one installed from git) is listed under "Not checked" and doesn't stop the scan.
