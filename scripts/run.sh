@@ -310,6 +310,14 @@ run_stamp() {
 	set_output attestation-path "$attestation"
 }
 
+eval_home() {
+	case "$1" in
+	"~") printf '%s' "$HOME" ;;
+	\~/*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
 run_xray() {
 	local report gate_code=0 args=(xray --format json)
 	local fail_on="${FAIL_ON:-kev,critical}"
@@ -330,6 +338,16 @@ run_xray() {
 		log "Docker is not available; running without code analysis"
 		args+=(--reachability off)
 	fi
+	local entry
+	for entry in ${DEPENDENCY_CACHE//,/ }; do
+		case "$entry" in
+		maven=* | cargo=* | npm=* | pypi=*) ;;
+		*) die 2 "dependency-cache entries must look like maven=<dir>, cargo=<dir>, npm=<dir> or pypi=<dir>, got \"$entry\"" ;;
+		esac
+		entry="${entry%%=*}=$(eval_home "${entry#*=}")"
+		[ -d "${entry#*=}" ] || die 2 "dependency-cache directory ${entry#*=} does not exist"
+		args+=(--dependency-cache "$entry")
+	done
 	args+=(--out "$report")
 	log "osty ${args[*]}"
 	"$osty" "${args[@]}" || die 1 "osty xray failed"

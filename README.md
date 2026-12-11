@@ -52,6 +52,8 @@ jobs:
 - It also fails (exit 3) if Osty loaded no vulnerability data or found no lockfile, so a scan that checked nothing never passes.
 - With `baseline`, only findings that are new since the baseline fail the step. Create it once with `write-baseline: .osty/baseline.json` and `fail-on: none`, then commit it.
 - Code analysis runs when Docker is available (it is on GitHub-hosted Linux runners). Set `reachability: off` to skip it.
+- Supports npm, pnpm, yarn, bun, uv, poetry, Pipfile, requirements.txt, Go, Cargo, Bundler, Composer, Maven and Gradle lockfiles. For Maven, run `mvn -q dependency:go-offline` first and set `dependency-cache: maven=~/.m2/repository` so parent POMs and BOMs resolve.
+- A package osty can't check (for example one installed from git) is listed under "Not checked" and doesn't stop the scan.
 
 ## Gate a lockfile on every pull request
 

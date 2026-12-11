@@ -50,6 +50,9 @@ def package_name(purl_base):
     return name.replace("%40", "@")
 
 
+MAX_ROWS = 15
+
+
 def incomplete_reason(report):
     packages = ((report.get("summary") or {}).get("packages") or {}).get("packages") or 0
     if packages == 0:
@@ -59,9 +62,24 @@ def incomplete_reason(report):
         return "No vulnerability data was loaded, so this is not a clean result. Check network access to feeds.osty.dev or provide a cached feed."
     for repo in report.get("repositories") or []:
         for lock in repo.get("lockfiles") or []:
-            if lock.get("issues"):
-                return f"{lock.get('path')} could not be read fully, so results are incomplete."
+            serious = [i for i in lock.get("issues") or [] if not is_package_note(i)]
+            if serious:
+                msg = f"{lock.get('path')} could not be read fully, so results are incomplete: {serious[0]}"
+                if any("parent" in str(i) and "not available" in str(i) for i in serious):
+                    msg = msg.rstrip(".") + "." + (" Maven parent POMs and BOMs are not downloaded. Run `mvn -q dependency:go-offline` first"
+                            " and set dependency-cache: maven=~/.m2/repository.")
+                return msg
     return ""
+
+
+def is_package_note(issue):
+    """One package osty could not check (for example a git source). The rest of the lockfile was checked."""
+    return str(issue).rstrip(".").endswith("cannot be verified")
+
+
+def package_notes(report):
+    return [str(i) for repo in report.get("repositories") or [] for lock in repo.get("lockfiles") or []
+            for i in lock.get("issues") or [] if is_package_note(i)]
 
 
 def matches(f, rules):
@@ -201,10 +219,17 @@ def main():
     lines += [f"### Osty X-Ray: {status}", "", head, ""]
     if groups:
         lines += ["| # | Upgrade | Advisories | New |", "| ---: | --- | --- | ---: |"]
-        for i, g in enumerate(groups, 1):
+        for i, g in enumerate(groups[:MAX_ROWS], 1):
             target = g["target"] or "no fix yet"
             lines.append(f"| {i} | **{package_name(g['purl_base'])}** {g['version']} → {target} | {counts_text(g)} | {g['new']} |")
         lines.append("")
+        if len(groups) > MAX_ROWS:
+            lines += [f"…and {len(groups) - MAX_ROWS} more upgrades, ranked lower. The full list is in the report (report-path output){' and the Security tab' if args.sarif else ''}.", ""]
+    notes = package_notes(report)
+    if notes:
+        lines += [f"Not checked ({len(notes)}): " + "; ".join(notes[:5]) + (" …" if len(notes) > 5 else ""), ""]
+        for n in notes[:10]:
+            print(f"::warning title=osty-action::{n}", file=sys.stderr)
     rule_text = "never fails" if "none" in rules else f"fails on: {', '.join(sorted(rules))}"
     lines.append(f"{matched} finding(s) matched ({rule_text}{', new only' if baseline else ''}).")
     outputs.update({"result": status, "exit-code": "1" if matched else "0", "actionable": str(len(actionable)),

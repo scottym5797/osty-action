@@ -30,6 +30,10 @@ inputs:
     description: "mode xray: auto runs Osty's code analysis when Docker is available; off skips it."
     required: false
     default: auto
+  dependency-cache:
+    description: "mode xray: comma- or newline-separated ecosystem=directory entries passed to osty as --dependency-cache, such as maven=~/.m2/repository after `mvn dependency:go-offline`. Needed for Maven parent POMs and BOMs."
+    required: false
+    default: ""
   version:
     description: osty release to download from github.com/osty-dev/osty, as 0.1.8, v0.1.8 or latest. The download is checksum-verified. Ignored when osty-bin is set.
     required: false
@@ -144,6 +148,7 @@ runs:
         WRITE_BASELINE: ${{ inputs.write-baseline }}
         SARIF: ${{ inputs.sarif }}
         REACHABILITY: ${{ inputs.reachability }}
+        DEPENDENCY_CACHE: ${{ inputs.dependency-cache }}
         OSTY_VERSION: ${{ inputs.version }}
         OSTY_BIN: ${{ inputs.osty-bin }}
         POLICY: ${{ inputs.policy }}
