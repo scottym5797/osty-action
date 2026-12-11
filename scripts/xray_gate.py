@@ -21,7 +21,8 @@ FAIL_ON_CHOICES = {"kev", "critical", "high", "any", "none"}
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--report", required=True)
+    p.add_argument("--report", default="")
+    p.add_argument("--site", default="", help="site.json from site_scan.py: report as a website check")
     p.add_argument("--fail-on", default="kev,critical")
     p.add_argument("--grace", default="kev=14d,critical=30d")
     p.add_argument("--baseline", default="", help="baseline file to read, created if missing (see --create-baseline)")
@@ -219,13 +220,31 @@ def write_sarif(path, groups, repo_root):
 def main():
     args = parse_args()
     rules = fail_on_set(args.fail_on)
+    lines, outputs = [], {}
+    site = None
+    if args.site:
+        with open(args.site, encoding="utf-8") as fh:
+            site = json.load(fh)
+        outputs["libraries"] = str(len(site.get("detections") or []))
+        if not site.get("detections"):
+            lines += ["### Osty site check: nothing recognized", "",
+                      f"Checked {len(site.get('fetched') or [])} scripts on {site.get('final_url') or site.get('url')}. "
+                      "No known library versions were visible. That doesn't mean the site is safe: most modern builds strip version information.", ""]
+            lines += site_notes(site)
+            outputs.update({"result": "passed", "exit-code": "0", "matched": "0", "due": "0", "upgrades": "0"})
+            finish(args, lines, outputs)
+            print("osty-action: site check found no recognizable libraries", file=sys.stderr)
+            return 0
+    if not args.report:
+        print("::error title=osty-action::--report is required", file=sys.stderr)
+        return 2
     with open(args.report, encoding="utf-8") as fh:
         report = json.load(fh)
-    lines, outputs = [], {}
+    title = "Osty site check" if site else "Osty X-Ray"
 
     reason = incomplete_reason(report)
     if reason:
-        lines += ["### Osty X-Ray: incomplete", "", reason, ""]
+        lines += [f"### {title}: incomplete", "", reason, ""]
         outputs.update({"result": "incomplete", "exit-code": "3"})
         finish(args, lines, outputs)
         print(f"::error title=osty-action::{reason}", file=sys.stderr)
@@ -283,17 +302,26 @@ def main():
     due_groups = [g for g in groups if g["due"] and not g["matched"]]
     packages = report["summary"]["packages"]["packages"]
 
-    if args.sarif:
+    if args.sarif and site:
+        print("::warning title=osty-action::sarif is not written in site mode: code scanning needs a file in the repository", file=sys.stderr)
+    elif args.sarif:
         write_sarif(args.sarif, groups, os.getcwd())
 
     status = "failed" if matched else "passed"
-    head = f"{len(actionable)} advisories in {len(groups)} of {packages} packages → {len(groups)} upgrades"
+    where = f" seen on {site.get('final_url') or site.get('url')}" if site else ""
+    noun = "libraries" if site else "packages"
+    if not actionable:
+        head = f"No known vulnerabilities in the {packages} {noun}{where}."
+        notes_top = [n for n in notes_top if not n.startswith("Started a baseline")]
+    else:
+        head = (f"{plural(len(actionable), 'advisory', 'advisories')} in {len(groups)} of {packages} {noun}{where}"
+                f" → {plural(len(groups), 'upgrade')}")
     if created and not started:
         head += f" · baseline from {day(created)}, {new} new since"
-    lines += [f"### Osty X-Ray: {status}", "", head, ""] + [n + "\n" for n in notes_top]
+    lines += [f"### {title}: {status}", "", head, ""] + [n + "\n" for n in notes_top]
     if due_groups:
         nxt = min(g["due"] for g in due_groups)
-        lines += [f"**{len(due_groups)} upgrade(s) have a deadline.** The first fails this check on {day(nxt)}.", ""]
+        lines += [f"**{plural(len(due_groups), 'upgrade')} {'has' if len(due_groups) == 1 else 'have'} a deadline.** The first fails this check on {day(nxt)}.", ""]
     if groups:
         lines += ["| # | Upgrade | Advisories | Status |", "| ---: | --- | --- | --- |"]
         for i, g in enumerate(groups[:MAX_ROWS], 1):
@@ -302,6 +330,13 @@ def main():
         lines.append("")
         if len(groups) > MAX_ROWS:
             lines += [f"…and {len(groups) - MAX_ROWS} more upgrades, ranked lower. The full list is in the report (report-path output){' and the Security tab' if args.sarif else ''}.", ""]
+    if site:
+        if any(g["purl_base"] == "pkg:npm/next" for g in groups):
+            lines += ["Next.js advisories mostly affect the server. A check from outside can't see whether your host already blocks them, so read these as \"upgrade\", not \"you are being attacked\".", ""]
+        lines += ["| Library | Version | Seen in |", "| --- | --- | --- |"]
+        for d in site["detections"]:
+            lines.append(f"| {d['name']} | {d['version']} | `{d['where'].split('?')[0][-70:]}` |")
+        lines += [""] + site_notes(site)
     notes = package_notes(report)
     if notes:
         lines += [f"Not checked ({len(notes)}): " + "; ".join(notes[:5]) + (" …" if len(notes) > 5 else ""), ""]
@@ -310,7 +345,7 @@ def main():
     for g in due_groups[:5]:
         print(f"::warning title=osty-action::{package_name(g['purl_base'])} {g['version']} → {g['target'] or 'no fix yet'} ({counts_text(g)}) fails this check from {day(g['due'])}", file=sys.stderr)
     rule_text = "never fails" if "none" in rules else f"fails on: {', '.join(sorted(rules))}; grace for findings already there: {grace_text(grace, rules)}" if created else f"fails on: {', '.join(sorted(rules))}"
-    lines.append(f"{matched} finding(s) fail this check ({rule_text}).")
+    lines.append(f"{plural(matched, 'finding')} {'fails' if matched == 1 else 'fail'} this check ({rule_text}).")
     outputs.update({"result": status, "exit-code": "1" if matched else "0", "actionable": str(len(actionable)),
                     "new": str(new), "matched": str(matched), "upgrades": str(len(groups)), "due": str(len(due_groups)),
                     "next-due": min(g["due"] for g in due_groups).strftime("%Y-%m-%d") if due_groups else ""})
@@ -319,6 +354,20 @@ def main():
     finish(args, lines, outputs)
     print(f"osty-action: xray {status}: {head}; {matched} matched fail-on", file=sys.stderr)
     return 1 if matched else 0
+
+
+def plural(n, one, many=None):
+    return f"{n} {one if n == 1 else (many or one + 's')}"
+
+
+def site_notes(site):
+    out = [f"Checked {len(site.get('fetched') or [])} scripts on the same site or known CDNs"
+           + (f", skipped {site['skipped']} on other sites" if site.get("skipped") else "")
+           + (f", left {site['unfetched']} unread at the limit" if site.get("unfetched") else "")
+           + ". Libraries whose builds hide their version can't be seen from outside.", ""]
+    for n in site.get("notes") or []:
+        out += [n + ".", ""]
+    return out
 
 
 def grace_text(grace, rules):

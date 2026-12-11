@@ -59,6 +59,31 @@ jobs:
 - Supports npm, pnpm, yarn, bun, uv, poetry, Pipfile, requirements.txt, Go, Cargo, Bundler, Composer, Maven and Gradle lockfiles. For Maven, run `mvn -q dependency:go-offline` first and set `dependency-cache: maven=~/.m2/repository` so parent POMs and BOMs resolve.
 - A package osty can't check (for example one installed from git) is listed under "Not checked" and doesn't stop the scan.
 
+## Watch a live website
+
+```yaml
+name: osty-site
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: osty-dev/osty-action@v2
+        with:
+          mode: site
+          url: https://example.com
+```
+
+- Osty fetches the page and the scripts it loads, like a browser would: same site and well-known CDNs only, plain GET requests, nothing else. Only check sites you own or may test.
+- It reads library versions from script addresses and contents (jQuery, React, Next.js, Angular, Vue, lodash, Bootstrap and more), then ranks them with the same `fail-on`, `grace` and baseline as `mode: xray`.
+- The summary lists every library it saw and the script it saw it in. Builds that strip versions hide libraries from any outside check, so "nothing recognized" is never reported as safe.
+- It reports incomplete (exit 3) if the page can't be fetched.
+
 ## Gate a lockfile on every pull request
 
 ```yaml

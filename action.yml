@@ -7,9 +7,13 @@ branding:
 
 inputs:
   mode:
-    description: "xray: scan dependencies for known vulnerabilities and fail on fail-on. verify: gate the lockfile against signed Guard verdicts (needs a verdict cache)."
+    description: "xray checks the repository's dependencies; site checks a live website from outside (set url); verify gates a lockfile with signed verdicts."
     required: false
     default: xray
+  url:
+    description: "mode site: the page to check, such as https://example.com. Osty fetches it and the scripts it loads, like a browser would, and nothing else."
+    required: false
+    default: ""
   fail-on:
     description: "mode xray: comma-separated findings that can fail the step: kev (known exploited), critical, high (and critical), any, or none."
     required: false
@@ -120,6 +124,12 @@ outputs:
   sarif-path:
     description: mode xray. Absolute path of the SARIF file, when sarif is set.
     value: ${{ steps.osty.outputs.sarif-path }}
+  libraries:
+    description: mode site. Number of libraries whose version was seen on the site.
+    value: ${{ steps.osty.outputs.libraries }}
+  site-path:
+    description: mode site. JSON listing what was fetched and which libraries were seen where.
+    value: ${{ steps.osty.outputs.site-path }}
   report-path:
     description: mode xray. Path of the full osty xray JSON report.
     value: ${{ steps.osty.outputs.report-path }}
@@ -148,16 +158,17 @@ outputs:
 runs:
   using: composite
   steps:
-    - if: inputs.mode == 'xray' && inputs.baseline == 'auto'
+    - if: (inputs.mode == 'xray' || inputs.mode == 'site') && inputs.baseline == 'auto'
       uses: actions/cache/restore@v4
       with:
         path: ${{ runner.temp }}/osty-baseline
-        key: osty-xray-baseline-${{ inputs.working-directory }}-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: osty-xray-baseline-${{ inputs.working-directory }}-
+        key: osty-${{ inputs.mode }}-baseline-${{ inputs.working-directory }}-${{ inputs.url }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: osty-${{ inputs.mode }}-baseline-${{ inputs.working-directory }}-${{ inputs.url }}-
     - id: osty
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
+        SITE_URL: ${{ inputs.url }}
         FAIL_ON: ${{ inputs.fail-on }}
         BASELINE: ${{ inputs.baseline }}
         GRACE: ${{ inputs.grace }}
@@ -181,8 +192,8 @@ runs:
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
         FAIL_ON_BLOCK: ${{ inputs.fail-on-block }}
       run: '"$GITHUB_ACTION_PATH/scripts/run.sh"'
-    - if: always() && inputs.mode == 'xray' && inputs.baseline == 'auto' && steps.osty.outputs.baseline-created == 'true'
+    - if: always() && (inputs.mode == 'xray' || inputs.mode == 'site') && inputs.baseline == 'auto' && steps.osty.outputs.baseline-created == 'true'
       uses: actions/cache/save@v4
       with:
         path: ${{ runner.temp }}/osty-baseline
-        key: osty-xray-baseline-${{ inputs.working-directory }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: osty-${{ inputs.mode }}-baseline-${{ inputs.working-directory }}-${{ inputs.url }}-${{ github.run_id }}-${{ github.run_attempt }}

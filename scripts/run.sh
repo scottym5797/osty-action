@@ -318,35 +318,59 @@ eval_home() {
 	esac
 }
 
-run_xray() {
-	local report gate_code=0 args=(xray --format json)
-	local fail_on="${FAIL_ON:-kev,critical}"
-	command -v python3 >/dev/null 2>&1 || die 1 "python3 is required for mode xray"
-	local rule
+# Shared by xray and site: validates fail-on and grace, picks the baseline, and fills GATE_COMMON.
+gate_setup() {
+	command -v python3 >/dev/null 2>&1 || die 1 "python3 is required for mode ${MODE:-xray}"
+	local fail_on="${FAIL_ON:-kev,critical}" grace="${GRACE:-kev=14d,critical=30d}" rule tok
 	for rule in ${fail_on//,/ }; do
 		case "$rule" in
 		kev | critical | high | any | none) ;;
 		*) die 2 "fail-on must be a comma-separated list of kev, critical, high, any or none, got \"$fail_on\"" ;;
 		esac
 	done
-	local grace="${GRACE:-kev=14d,critical=30d}" tok
 	for tok in ${grace//,/ }; do
 		[[ "$tok" =~ ^((kev|critical|high|any)=)?([0-9]+d|0|forever)$ ]] ||
 			die 2 "grace must look like kev=14d,critical=30d, 0 or forever, got \"$grace\""
 	done
-	local baseline_file="" create_baseline=true
+	BASELINE_FILE=""
+	CREATE_BASELINE=true
 	case "${BASELINE:-auto}" in
 	none) ;;
 	auto)
 		[ -n "${OSTY_BASELINE_DIR:-}" ] || die 2 "baseline auto needs OSTY_BASELINE_DIR; set baseline to a file path or none"
-		baseline_file="$OSTY_BASELINE_DIR/baseline.json"
+		BASELINE_FILE="$OSTY_BASELINE_DIR/baseline.json"
 		;;
-	*) baseline_file="$BASELINE" ;;
+	*) BASELINE_FILE="$BASELINE" ;;
 	esac
 	# Pull requests read a baseline but never start one: only pushes and scheduled runs do.
 	case "${GITHUB_EVENT_NAME:-}" in
-	pull_request | pull_request_target | merge_group) create_baseline=false ;;
+	pull_request | pull_request_target | merge_group) CREATE_BASELINE=false ;;
 	esac
+	GATE_COMMON=(--fail-on "$fail_on" --grace "$grace" --create-baseline "$CREATE_BASELINE")
+	if [ -n "$BASELINE_FILE" ]; then GATE_COMMON+=(--baseline "$BASELINE_FILE"); fi
+	if [ -n "${SARIF:-}" ]; then GATE_COMMON+=(--sarif "$SARIF"); fi
+	if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then GATE_COMMON+=(--summary "$GITHUB_STEP_SUMMARY"); fi
+	if [ -n "${GITHUB_OUTPUT:-}" ]; then GATE_COMMON+=(--outputs "$GITHUB_OUTPUT"); fi
+}
+
+# Runs the gate and turns its exit code into the step's result.
+gate_run() {
+	local what=$1 gate_code=0
+	shift
+	python3 -I "$GITHUB_ACTION_PATH/scripts/xray_gate.py" "$@" "${GATE_COMMON[@]}" || gate_code=$?
+	if [ -n "$BASELINE_FILE" ] && [ "${BASELINE:-auto}" != "auto" ] && [ "$CREATE_BASELINE" = true ] && git -C "$(dirname "$BASELINE_FILE")" status --porcelain -- "$(basename "$BASELINE_FILE")" 2>/dev/null | grep -q '^??'; then
+		echo "::warning title=osty-action::Started a baseline at $BASELINE_FILE. Commit it, or deadlines restart on every run."
+	fi
+	case "$gate_code" in
+	0) ;;
+	1) die 1 "$what found vulnerabilities matching fail-on (${FAIL_ON:-kev,critical})" ;;
+	*) exit "$gate_code" ;;
+	esac
+}
+
+run_xray() {
+	local report args=(xray --format json) entry
+	gate_setup
 	report="$(mktemp "$state_dir/osty-xray-XXXXXX")"
 	if [ "${REACHABILITY:-auto}" = "off" ]; then
 		args+=(--reachability off)
@@ -356,7 +380,6 @@ run_xray() {
 		log "Docker is not available; running without code analysis"
 		args+=(--reachability off)
 	fi
-	local entry
 	for entry in ${DEPENDENCY_CACHE//,/ }; do
 		case "$entry" in
 		maven=* | cargo=* | npm=* | pypi=*) ;;
@@ -370,20 +393,38 @@ run_xray() {
 	log "osty ${args[*]}"
 	"$osty" "${args[@]}" || die 1 "osty xray failed"
 	set_output report-path "$report"
-	local gate=(--report "$report" --fail-on "$fail_on" --grace "$grace" --create-baseline "$create_baseline")
-	[ -n "$baseline_file" ] && gate+=(--baseline "$baseline_file")
-	[ -n "${SARIF:-}" ] && gate+=(--sarif "$SARIF")
-	[ -n "${GITHUB_STEP_SUMMARY:-}" ] && gate+=(--summary "$GITHUB_STEP_SUMMARY")
-	[ -n "${GITHUB_OUTPUT:-}" ] && gate+=(--outputs "$GITHUB_OUTPUT")
-	python3 -I "$GITHUB_ACTION_PATH/scripts/xray_gate.py" "${gate[@]}" || gate_code=$?
-	if [ -n "$baseline_file" ] && [ "${BASELINE:-auto}" != "auto" ] && [ "$create_baseline" = true ] && git -C "$(dirname "$baseline_file")" status --porcelain -- "$(basename "$baseline_file")" 2>/dev/null | grep -q '^??'; then
-		echo "::warning title=osty-action::Started a baseline at $baseline_file. Commit it, or deadlines restart on every run."
-	fi
-	case "$gate_code" in
-	0) ;;
-	1) die 1 "osty xray found vulnerabilities matching fail-on ($fail_on)" ;;
-	*) exit "$gate_code" ;;
+	gate_run "osty xray" --report "$report"
+}
+
+run_site() {
+	[ -n "${SITE_URL:-}" ] || die 2 "mode site needs url, such as url: https://example.com"
+	case "$SITE_URL" in
+	https://* | http://*) ;;
+	*) die 2 "url must start with https:// or http://, got \"$SITE_URL\"" ;;
 	esac
+	gate_setup
+	local site_dir report scan_code=0 extra=()
+	site_dir="$(mktemp -d "$state_dir/osty-site-XXXXXX")"
+	report="$(mktemp "$state_dir/osty-site-report-XXXXXX")"
+	log "checking $SITE_URL passively: the page and the scripts it loads"
+	python3 -I "$GITHUB_ACTION_PATH/scripts/site_scan.py" --url "$SITE_URL" --out "$site_dir/scan" || scan_code=$?
+	case "$scan_code" in
+	0) ;;
+	3)
+		{ [ -n "${GITHUB_STEP_SUMMARY:-}" ] && printf '### Osty site check: incomplete\n\nCould not fetch %s, so nothing was checked.\n' "$SITE_URL" >>"$GITHUB_STEP_SUMMARY"; } || true
+		set_output result incomplete
+		set_output exit-code 3
+		exit 3
+		;;
+	*) exit "$scan_code" ;;
+	esac
+	set_output site-path "$site_dir/scan/site.json"
+	if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["detections"] else 1)' "$site_dir/scan/site.json"; then
+		(cd "$site_dir/scan" && "$osty" xray --format json --reachability off --out "$report") || die 1 "osty xray failed"
+		set_output report-path "$report"
+		extra=(--report "$report")
+	fi
+	gate_run "osty site check" --site "$site_dir/scan/site.json" ${extra[@]+"${extra[@]}"}
 }
 
 main() {
@@ -398,8 +439,12 @@ main() {
 		run_xray
 		return 0
 		;;
+	site)
+		run_site
+		return 0
+		;;
 	verify) ;;
-	*) die 2 "mode must be xray or verify, got \"${MODE}\"" ;;
+	*) die 2 "mode must be xray, site or verify, got \"${MODE}\"" ;;
 	esac
 	policy="$(resolve_policy)"
 	validate_policy "$policy"
