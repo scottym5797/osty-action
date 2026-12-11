@@ -108,7 +108,7 @@ def build_groups(findings):
         g["epss"] = max((f.get("epss_score") or 0) for f in fs)
         g["locations"] = sorted({loc for f in fs for loc in (f.get("locations") or [])})
         out.append(g)
-    out.sort(key=lambda g: (-g["kev"], -g["critical"], -(g["critical"] + g["high"]), -g["epss"], g["purl_base"]))
+    out.sort(key=lambda g: (not g["target"], -g["kev"], -g["critical"], -(g["critical"] + g["high"]), -g["epss"], g["purl_base"]))
     return out
 
 
