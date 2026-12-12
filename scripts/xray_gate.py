@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 
 SEVERITY_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
 FAIL_ON_CHOICES = {"kev", "critical", "high", "any", "none"}
@@ -338,7 +339,7 @@ def main():
             lines += ["Next.js advisories mostly affect the server. A check from outside can't see whether your host already blocks them, so read these as \"upgrade\", not \"you are being attacked\".", ""]
         lines += ["| Library | Version | Seen in |", "| --- | --- | --- |"]
         for d in site["detections"]:
-            lines.append(f"| {d['name']} | {d['version']} | `{d['where'].split('?')[0][-70:]}` |")
+            lines.append(f"| {d['name']} | {d['version']} | `{short_url(d['where'])}` |")
         lines += [""] + site_notes(site)
     notes = package_notes(report)
     if notes:
@@ -364,6 +365,17 @@ NO_BASELINE = False
 
 def plural(n, one, many=None):
     return f"{n} {one if n == 1 else (many or one + 's')}"
+
+
+def short_url(url, limit=70):
+    """Shorten a script address without losing where it came from: keep the scheme, host and file name."""
+    url = url.split("?")[0].split("#")[0]
+    if len(url) <= limit:
+        return url
+    parts = urllib.parse.urlsplit(url)
+    if not parts.netloc:
+        return "…" + url[-(limit - 1):]
+    return f"{parts.scheme}://{parts.netloc}/…/{parts.path.rsplit('/', 1)[-1]}"
 
 
 def site_notes(site):
