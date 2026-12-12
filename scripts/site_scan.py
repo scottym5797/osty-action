@@ -13,13 +13,13 @@ Writes, in --out:
 Exit codes: 0 done (even if nothing was recognized), 3 the page could not be fetched.
 """
 import argparse
+import concurrent.futures
 import gzip
 import heapq
 import json
 import os
 import re
 import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +28,7 @@ USER_AGENT = "osty-site-check/0.2 (+https://osty.dev)"
 MAX_FILE_BYTES = 6 * 1024 * 1024
 MAX_TOTAL_BYTES = 40 * 1024 * 1024
 TIMEOUT = 20
+PARALLEL = 6  # scripts fetched at once, the same per-site limit browsers use
 CDN_HOSTS = {
     "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com", "code.jquery.com", "ajax.googleapis.com",
     "stackpath.bootstrapcdn.com", "maxcdn.bootstrapcdn.com", "cdn.skypack.dev", "esm.sh", "ga.jspm.io",
@@ -161,7 +162,7 @@ def add(found, name, version, url, how):
         found[key] = {"name": name, "version": version, "where": url, "how": how}
 
 
-def scan(url, max_scripts):
+def scan(url, max_scripts, parallel=PARALLEL):
     report = {"url": url, "fetched": [], "skipped": 0, "errors": [], "notes": [], "detections": []}
     try:
         final, status, headers, body = fetch(url)
@@ -212,24 +213,35 @@ def scan(url, max_scripts):
     for ref in JS_REF.findall(html):
         push(ref, final, 3)
 
-    total = 0
-    while queue and len(report["fetched"]) < max_scripts and total < MAX_TOTAL_BYTES:
-        u = heapq.heappop(queue)[2]
-        try:
-            _, st, _, js = fetch(u)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            report["errors"].append(f"{u}: {getattr(exc, 'reason', exc)}")
-            continue
-        if st >= 400:
-            report["errors"].append(f"{u}: HTTP {st}")
-            continue
-        total += len(js)
-        report["fetched"].append(u)
-        text = js.decode("utf-8", "replace")
-        detect_content(text, u, found)
-        for ref in dict.fromkeys(JS_REF.findall(text)):
-            push(ref, u, 3)
-        time.sleep(0.05)
+    # Worker threads only download. Detection and the queue stay on this thread, so the
+    # scripts found and the libraries detected do not depend on which download finishes first.
+    total, attempts, running = 0, 0, {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+        while True:
+            while (queue and len(running) < parallel and total < MAX_TOTAL_BYTES
+                   and len(report["fetched"]) + len(running) < max_scripts):
+                u = heapq.heappop(queue)[2]
+                running[pool.submit(fetch, u)] = (attempts, u)
+                attempts += 1
+            if not running:
+                break
+            done, _ = concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in sorted(done, key=lambda f: running[f][0]):
+                _, u = running.pop(fut)
+                try:
+                    _, st, _, js = fut.result()
+                except (urllib.error.URLError, OSError, ValueError) as exc:
+                    report["errors"].append(f"{u}: {getattr(exc, 'reason', exc)}")
+                    continue
+                if st >= 400:
+                    report["errors"].append(f"{u}: HTTP {st}")
+                    continue
+                total += len(js)
+                report["fetched"].append(u)
+                text = js.decode("utf-8", "replace")
+                detect_content(text, u, found)
+                for ref in dict.fromkeys(JS_REF.findall(text)):
+                    push(ref, u, 3)
     report["unfetched"] = len(queue)
 
     dets = list(found.values())
@@ -263,12 +275,13 @@ def main():
     p.add_argument("--url", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--max-scripts", type=int, default=80)
+    p.add_argument("--parallel", type=int, default=PARALLEL, help="scripts to fetch at once (1 fetches one at a time)")
     a = p.parse_args()
     if not re.match(r"https?://", a.url):
         print(f"::error title=osty-action::url must start with https:// or http://, got \"{a.url}\"", file=sys.stderr)
         return 2
     os.makedirs(a.out, exist_ok=True)
-    report = scan(a.url, a.max_scripts)
+    report = scan(a.url, a.max_scripts, max(1, a.parallel))
     with open(os.path.join(a.out, "site.json"), "w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2)
     if report.get("error"):
