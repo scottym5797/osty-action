@@ -112,9 +112,9 @@ Tell the user, briefly:
 
 ## Keep it checked
 
-If the user wants this repeated, offer to add these lines to the repository's `AGENTS.md`:
+If the user wants this repeated, offer to add these lines to the repository's `AGENTS.md`, with the address you read this file from:
 
 ```md
 ## Dependencies
-After changing dependencies, check them with Osty: follow https://osty.dev/agents.md.
+After changing dependencies, check them with Osty: follow <address of this file>.
 ```
