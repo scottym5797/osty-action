@@ -90,7 +90,7 @@ Each target is the lowest version that fixes every advisory Osty found for that 
 
 ## 4. Fix them
 
-First, run the project's tests and build once, before changing anything, so you know whether they already pass. If they already fail, note it: afterwards, judge each upgrade by whether it adds new failures.
+First, install the project's dependencies with its own package manager (for example `npm ci`), then run its tests and build once, before changing anything, so you know whether they already pass. If they already fail, note it: afterwards, judge each upgrade by whether it adds new failures.
 
 Fix every package that has a known-exploited or critical advisory. List the others in your report (step 5) and ask whether to continue with them. Finish that before step 6.
 
@@ -117,7 +117,7 @@ This check was a snapshot. New vulnerabilities are published every day, and depe
 
 Ask short questions, one at a time, at most three. Skip any question the repository already answers. For example, a `.github/workflows` folder means it uses GitHub Actions; with no such folder, ask whether the code is on GitHub.
 
-1. **Does this project use GitHub Actions, or could it?** If so, offer to add a workflow that runs Osty on every pull request and every night. New problems fail the pull request. Problems that were already there get a deadline (14 days if known exploited, 30 if critical), so the build stays green while they are fixed. Show the file and ask before writing it to `.github/workflows/osty.yml`. Use the repository's default branch instead of `main`:
+1. **Does this project use GitHub Actions, or could it?** If so, offer to add a workflow that runs Osty on every pull request and every night. New problems fail the pull request. Problems that were already there get a deadline (14 days if known exploited, 30 if critical), so the build stays green while they are fixed. Show the file and ask before writing it to `.github/workflows/osty.yml`; showing it and asking is part of this same question. Use the repository's default branch instead of `main`:
 
    ```yaml
    name: osty
@@ -136,7 +136,20 @@ Ask short questions, one at a time, at most three. Skip any question the reposit
              grace: kev=14d,critical=30d
    ```
 
-2. **Is this a website, and is it live?** For a web app, ask whether it is deployed and at which address. If it is, offer to check the live site from outside, the way a browser loads it. Osty reads the library versions in its scripts and ranks them the same way. It can run nightly in the workflow above with `mode: site` and `url: <address>`, or once with `osty-check site <address>`. That needs the Osty CLI: ask before installing it with `curl -fsSL <site this file came from>/install.sh | sh`. Only check sites the user runs.
+2. **Is this a website, and is it live?** For a web app, ask whether it is deployed and at which address. If it is, offer to check the live site from outside, the way a browser loads it. Osty reads the library versions in its scripts and ranks them the same way. If they use the workflow above, offer to add this job to it. It runs on GitHub each night and installs nothing on their machine:
+
+   ```yaml
+     site:
+       if: github.event_name != 'pull_request'
+       runs-on: ubuntu-latest
+       steps:
+         - uses: scottym5797/osty-action@xray-mode
+           with:
+             mode: site
+             url: <address>
+   ```
+
+   Otherwise it can run once on their machine with `osty-check site <address>`. That needs the Osty CLI: ask before installing it with `curl -fsSL <site this file came from>/install.sh | sh`. Only check sites the user runs.
 
 3. **Should future agents re-check after changing dependencies?** If so, offer to add these lines to the repository's `AGENTS.md`, using the address you read this file from:
 
