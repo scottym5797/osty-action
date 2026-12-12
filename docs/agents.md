@@ -63,6 +63,8 @@ if not ((r.get("summary") or {}).get("packages") or {}).get("packages"):
 def key(v):
     return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in v.replace("-", ".").split(".")]
 rank = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+def malware(f):
+    return any(str(i).startswith("MAL-") for i in [f.get("advisory_key")] + (f.get("aliases") or []))
 groups = defaultdict(list)
 for f in r.get("findings") or []:
     if f.get("classification") == "ACTIONABLE":
@@ -76,21 +78,38 @@ for (purl, ver), fs in groups.items():
     high = sum(1 for f in fs if str(f.get("severity")).upper() == "HIGH")
     worst = max(rank.get(str(f.get("severity")).upper(), 0) for f in fs)
     where = sorted({l for f in fs for l in f.get("locations") or []})
-    rows.append((target is None, -kev, -worst, -crit, -high, purl.split("/", 1)[-1], ver, target, len(fs), kev, crit, high, where))
+    mal = [f for f in fs if malware(f)]
+    if mal:
+        clean = [f["fixed_version"] for f in mal if f.get("fixed_version")]
+        target = max(clean, key=key) if len(clean) == len(mal) else None
+    rows.append((not mal, target is None, -kev, -worst, -crit, -high, purl.split("/", 1)[-1], ver, target, len(fs), kev, crit, high, where))
 rows.sort()
+npkg = r["summary"]["packages"]["packages"]
+nmal = sum(1 for r_ in rows if not r_[0])
+print(f"MALWARE: {nmal} package(s) contain known malware." if nmal else f"Malware: none known in the {npkg} packages Osty read.")
 if not rows:
     print("No known vulnerabilities in the packages Osty read.")
 for i, r_ in enumerate(rows, 1):
-    *_, name, ver, target, n, kev, crit, high, where = r_
+    clean, *_, name, ver, target, n, kev, crit, high, where = r_
+    if not clean:
+        print(f"{i}. MALWARE {name} {ver} -> {target or 'remove it: every version is malicious'} | {', '.join(where)}")
+        continue
     print(f"{i}. {name} {ver} -> {target or 'no fixed version yet'} | {n} advisories, {kev} known exploited, {crit} critical, {high} high | {', '.join(where)}")
 EOF
 ```
 
-Each target is the lowest version that fixes every advisory Osty found for that package. A package can appear twice when two versions of it are installed. "Known exploited" means the vulnerability is on CISA's list of vulnerabilities attacked in the wild.
+The first line says whether any installed package is known malware, from the malicious-package records in Osty's signed feed. Malware is listed first. Each other target is the lowest version that fixes every advisory Osty found for that package. A package can appear twice when two versions of it are installed. "Known exploited" means the vulnerability is on CISA's list of vulnerabilities attacked in the wild.
 
 ## 4. Fix them
 
-First, install the project's dependencies with its own package manager (for example `npm ci`), then run its tests and build once, before changing anything, so you know whether they already pass. If they already fail, note it: afterwards, judge each upgrade by whether it adds new failures.
+If step 3 lists malware, fix it first and without asking, before installing anything:
+
+1. Do not run the project's install or build yet, and do not run any install scripts: they are how malware runs.
+2. Change only the manifest and lockfile. Move the package to the clean version shown, with the package manager's lockfile-only mode and scripts off (for example `npm install color-string@2.1.2 --package-lock-only --ignore-scripts`, with `--save-exact` if the old version was pinned exactly). If every version is malicious, remove the package, or the dependency that pulls it in, and tell the user what used it.
+3. Run step 2 and step 3 again and confirm the malware line now says none.
+4. Tell the user plainly that any machine or CI runner that installed the malicious version may have run its code, and that the secrets those machines can reach (tokens, SSH and cloud keys, `.env` files) should be rotated. Do not rotate anything yourself.
+
+Then, install the project's dependencies with its own package manager (for example `npm ci`), then run its tests and build once, before changing anything, so you know whether they already pass. If they already fail, note it: afterwards, judge each upgrade by whether it adds new failures.
 
 Fix every package that has a known-exploited or critical advisory. List the others in your report (step 5) and ask whether to continue with them. Finish that before step 6.
 
@@ -107,6 +126,7 @@ Then run step 2 and step 3 again to confirm the fixed packages are gone.
 
 Tell the user, briefly:
 
+- the malware line: none found in how many packages, or what you removed or replaced and what to rotate
 - what you upgraded, from which version to which, and whether tests passed
 - what you skipped and why
 - what remains, especially anything with no fixed version yet
