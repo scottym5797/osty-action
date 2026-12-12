@@ -156,7 +156,7 @@ Ask short questions, one at a time, at most three. Skip any question the reposit
        runs-on: ubuntu-latest
        steps:
          - uses: actions/checkout@v4
-         - uses: scottym5797/osty-action@4ed771d6b7e91195a37a5c52d2012595a8c820e4
+         - uses: scottym5797/osty-action@80b5c75a83622fed98d2831372a0ae958e39aded
            with:
              version: 0.1.8
              fail-on: kev,critical
@@ -172,7 +172,7 @@ Ask short questions, one at a time, at most three. Skip any question the reposit
        if: github.event_name != 'pull_request'
        runs-on: ubuntu-latest
        steps:
-         - uses: scottym5797/osty-action@4ed771d6b7e91195a37a5c52d2012595a8c820e4
+         - uses: scottym5797/osty-action@80b5c75a83622fed98d2831372a0ae958e39aded
            with:
              version: 0.1.8
              mode: site
